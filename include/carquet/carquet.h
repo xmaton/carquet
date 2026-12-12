@@ -1472,6 +1472,35 @@ typedef struct carquet_io {
      * or is freed).
      */
     const uint8_t* (*view)(void* ctx, int64_t offset, size_t size);
+    /**
+     * Optional (may be NULL): the decompressed payload, size bytes, of the
+     * page whose compressed payload starts at offset, where the source keeps
+     * it (see decompressed), or NULL. The page is then read where it lies, as
+     * an uncompressed page from a view is, with the same lifetime, and is not
+     * read or decompressed.
+     */
+    const uint8_t* (*view_decompressed)(void* ctx, int64_t offset, size_t size);
+    /**
+     * Optional (may be NULL; with decompressed): memory of the source's, size
+     * bytes, to decompress the page whose compressed payload starts at offset
+     * into, or NULL (then the reader's own). decompressed follows.
+     */
+    uint8_t* (*decompress_into)(void* ctx, int64_t offset, size_t size);
+    /**
+     * With decompress_into: the page at offset was decompressed into data
+     * (ok), or it failed (data is then the source's to free; the return value
+     * is not used). On ok the source keeps the page, for view_decompressed,
+     * and returns the bytes to read it from: data, or a copy it kept before
+     * (and data is freed). Those bytes have view's lifetime.
+     */
+    const uint8_t* (*decompressed)(void* ctx, int64_t offset, uint8_t* data, size_t size, bool ok);
+    /**
+     * Whether the bytes of view, view_decompressed and decompressed stay valid
+     * until a column reader is reset or freed, not only while it is on their
+     * page. The reader then keeps no copy of a page or a dictionary whose
+     * values point into them.
+     */
+    bool views_outlive_pages;
 } carquet_io_t;
 
 /**

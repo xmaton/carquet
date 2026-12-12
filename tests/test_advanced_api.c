@@ -1013,11 +1013,23 @@ static int test_lazy_values(carquet_compression_t codec, bool use_mmap) {
 /* ======================================================================
  * Test: carquet_reader_open_io()
  *
- * A file read through an I/O source, three ways: read_at only; a view of
+ * A file read through an I/O source, five ways: read_at only; a view of
  * the file's second half (pages in the first half are read, the others
- * decompressed in place); a view of all of it. Each agrees with
- * carquet_reader_open, eager and lazy (carquet_column_set_lazy_values).
+ * decompressed in place); a view of all of it; a view of all of it, with
+ * pages decompressed into the source's memory and kept there; read_at only,
+ * with pages decompressed into the source's memory, which never finds a kept
+ * one, so each is decompressed again and the source hands back its first
+ * copy. Each agrees with carquet_reader_open, eager and lazy
+ * (carquet_column_set_lazy_values); in the last two the source's bytes
+ * outlive the pages, and every string points into them: nothing was copied.
  * ====================================================================== */
+
+#define IO_KEPT_PAGES 512
+typedef struct {
+    int64_t offset;
+    size_t size;
+    uint8_t* data;
+} io_test_page_t;
 
 typedef struct {
     const uint8_t* data;
@@ -1025,6 +1037,11 @@ typedef struct {
     size_t view_from; /* views only of ranges starting here or later */
     int reads;        /* read_at calls */
     int views;        /* view calls that returned bytes */
+    bool find_kept;   /* view_decompressed finds the pages kept */
+    int kept;         /* decompressed pages kept */
+    int kept_views;   /* view_decompressed calls that returned bytes */
+    int copies;       /* decompressed calls that handed back an earlier copy */
+    io_test_page_t pages[IO_KEPT_PAGES];
 } io_test_source_t;
 
 static int64_t io_test_read_at(void* ctx, int64_t offset, void* buf, size_t size, carquet_error_t* error) {
@@ -1044,6 +1061,47 @@ static const uint8_t* io_test_view(void* ctx, int64_t offset, size_t size) {
     }
     s->views++;
     return s->data + offset;
+}
+
+static const uint8_t* io_test_find(io_test_source_t* s, int64_t offset, size_t size) {
+    for (int i = 0; i < s->kept; i++) {
+        if (s->pages[i].offset == offset && s->pages[i].size == size) return s->pages[i].data;
+    }
+    return NULL;
+}
+
+static const uint8_t* io_test_view_decompressed(void* ctx, int64_t offset, size_t size) {
+    io_test_source_t* s = (io_test_source_t*)ctx;
+    const uint8_t* kept = s->find_kept ? io_test_find(s, offset, size) : NULL;
+    s->kept_views += kept != NULL;
+    return kept;
+}
+
+static uint8_t* io_test_decompress_into(void* ctx, int64_t offset, size_t size) {
+    io_test_source_t* s = (io_test_source_t*)ctx;
+    (void)offset;
+    return s->kept < IO_KEPT_PAGES ? (uint8_t*)malloc(size ? size : 1) : NULL;
+}
+
+static const uint8_t* io_test_decompressed(void* ctx, int64_t offset, uint8_t* data, size_t size, bool ok) {
+    io_test_source_t* s = (io_test_source_t*)ctx;
+    const uint8_t* earlier = ok ? io_test_find(s, offset, size) : NULL;
+    if (!ok || earlier) {
+        free(data);
+        s->copies += earlier != NULL;
+        return earlier;
+    }
+    s->pages[s->kept++] = (io_test_page_t){ offset, size, data };
+    return data;
+}
+
+/* whether p lies in the file's bytes or a page the source kept */
+static bool io_test_holds(const io_test_source_t* s, const uint8_t* p) {
+    if (p >= s->data && p < s->data + s->size) return true;
+    for (int i = 0; i < s->kept; i++) {
+        if (p >= s->pages[i].data && p < s->pages[i].data + s->pages[i].size) return true;
+    }
+    return false;
 }
 
 #define IO_ROWS 20000
@@ -1098,10 +1156,18 @@ static int test_open_io(void) {
     static int64_t na[2][IO_ROWS];
     static carquet_byte_array_t sa[2][IO_ROWS];
     static int16_t la[2][IO_ROWS];
-    size_t view_from[3] = { (size_t)-1, size / 2, 0 };
-    for (int mode = 0; mode < 3; mode++) {
-        io_test_source_t src = { bytes, size, view_from[mode], 0, 0 };
-        carquet_io_t io = { &src, io_test_read_at, mode == 0 ? NULL : io_test_view };
+    size_t view_from[5] = { (size_t)-1, size / 2, 0, 0, (size_t)-1 };
+    static io_test_source_t src;
+    for (int mode = 0; mode < 5; mode++) {
+        bool keep = mode >= 3;
+        memset(&src, 0, sizeof(src));
+        src.data = bytes;
+        src.size = size;
+        src.view_from = view_from[mode];
+        src.find_kept = mode == 3;
+        carquet_io_t io = { &src, io_test_read_at, mode == 0 || mode == 4 ? NULL : io_test_view,
+                            keep ? io_test_view_decompressed : NULL, keep ? io_test_decompress_into : NULL,
+                            keep ? io_test_decompressed : NULL, keep };
         carquet_reader_t* r = carquet_reader_open_io(&io, (int64_t)size, &ropts, &err);
         if (!r) TEST_FAIL("open_io", err.message);
         if (carquet_reader_num_rows(r) != IO_ROWS) TEST_FAIL("open_io", "row count");
@@ -1129,15 +1195,23 @@ static int test_open_io(void) {
                                        : sa[0][i].length == sa[1][i].length &&
                                          memcmp(sa[0][i].data, sa[1][i].data, (size_t)sa[0][i].length) == 0;
                     if (!same) TEST_FAIL("open_io", "values differ");
+                    if (keep && c == 1 && sa[1][i].length > 0 && !io_test_holds(&src, sa[1][i].data))
+                        TEST_FAIL("open_io", "a string copied out of the source's bytes");
                 }
                 carquet_column_reader_free(a);
                 carquet_column_reader_free(b);
             }
         }
-        /* without a view every read is a read_at; with one, pages come from it */
-        if (mode == 0 && (src.views != 0 || src.reads == 0)) TEST_FAIL("open_io", "read_at only: views used");
-        if (mode > 0 && src.views == 0) TEST_FAIL("open_io", "no page read from a view");
+        /* without a view every read is a read_at; with one, pages come from it;
+         * pages kept decompressed are read again from the source */
+        if ((mode == 0 || mode == 4) && src.views != 0) TEST_FAIL("open_io", "read_at only: views used");
+        if (mode == 0 && src.reads == 0) TEST_FAIL("open_io", "no read_at");
+        if (mode > 0 && mode < 4 && src.views == 0) TEST_FAIL("open_io", "no page read from a view");
+        if (keep && src.kept == 0) TEST_FAIL("open_io", "no page decompressed into the source");
+        if (mode == 3 && src.kept_views == 0) TEST_FAIL("open_io", "no kept page read again");
+        if (mode == 4 && src.copies == 0) TEST_FAIL("open_io", "no earlier copy handed back");
         carquet_reader_close(r);
+        for (int i = 0; i < src.kept; i++) free(src.pages[i].data);
     }
     carquet_reader_close(plain);
     free(bytes);

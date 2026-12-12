@@ -2721,12 +2721,15 @@ static carquet_status_t acquire_decompress_target(
  * list instead of the decompress buffer, which the next page reuses:
  * *payload_retained is then set, the bytes live until the list is flushed, and
  * the caller has neither a copy to make nor pointers to rebase. The caller
- * drops the node (drop_retained_page) if the page then fails to decode. */
+ * drops the node (drop_retained_page) if the page then fails to decode.
+ * A page decompressed into memory of an I/O source's (into, not NULL) goes
+ * there instead, and is never retained. */
 static carquet_status_t prepare_data_page_payload(
     carquet_column_reader_t* reader,
     const parquet_column_metadata_t* col_meta,
     const parquet_page_header_t* page_header,
     const uint8_t* compressed,
+    uint8_t* into,
     const uint8_t** page_data,
     size_t* page_size,
     bool* payload_retained,
@@ -2750,10 +2753,10 @@ static carquet_status_t prepare_data_page_payload(
         return CARQUET_OK;
     }
 
-    bool retain = page_values_point_into_payload(
+    bool retain = !into && page_values_point_into_payload(
         reader, is_v2 ? page_header->data_page_header_v2.encoding
                       : page_header->data_page_header.encoding);
-    uint8_t* target = NULL;
+    uint8_t* target = into;
 
     if (is_v2) {
         const parquet_data_page_header_v2_t* v2h = &page_header->data_page_header_v2;
@@ -2764,11 +2767,13 @@ static carquet_status_t prepare_data_page_payload(
             (size_t)page_header->uncompressed_page_size - levels_size;
         size_t total_needed = levels_size + uncompressed_data_size;
 
-        status = acquire_decompress_target(
-            reader, total_needed, retain, "Failed to allocate V2 decompress buffer",
-            &target, error);
-        if (status != CARQUET_OK) {
-            return status;
+        if (!target) {
+            status = acquire_decompress_target(
+                reader, total_needed, retain, "Failed to allocate V2 decompress buffer",
+                &target, error);
+            if (status != CARQUET_OK) {
+                return status;
+            }
         }
 
         /* V2 levels are stored uncompressed ahead of the data section. */
@@ -2806,11 +2811,13 @@ static carquet_status_t prepare_data_page_payload(
         return CARQUET_OK;
     }
 
-    status = acquire_decompress_target(
-        reader, (size_t)page_header->uncompressed_page_size, retain,
-        "Failed to allocate decompress buffer", &target, error);
-    if (status != CARQUET_OK) {
-        return status;
+    if (!target) {
+        status = acquire_decompress_target(
+            reader, (size_t)page_header->uncompressed_page_size, retain,
+            "Failed to allocate decompress buffer", &target, error);
+        if (status != CARQUET_OK) {
+            return status;
+        }
     }
 
     char diag[CARQUET_DECOMPRESS_DIAG_SIZE];
@@ -3059,74 +3066,105 @@ static carquet_status_t load_dictionary_page_fread_at(
         return status;
     }
 
-    /* Read compressed data (from prebuffer cache or file) */
-    uint8_t* compressed = carquet_mem_malloc(page_header.compressed_page_size);
-    if (!compressed) {
-        CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate compressed buffer");
-        return CARQUET_ERROR_OUT_OF_MEMORY;
-    }
-
     int64_t dict_data_offset;
     if (!checked_add_i64(dict_offset, (int64_t)header_size, &dict_data_offset)) {
-        carquet_mem_free(compressed);
         CARQUET_SET_ERROR(error, CARQUET_ERROR_INVALID_PAGE, "Dictionary page offset overflow");
         return CARQUET_ERROR_INVALID_PAGE;
     }
-    if (prebuf_read_at(file_reader, dict_data_offset,
-                       compressed, page_header.compressed_page_size) !=
-        (size_t)page_header.compressed_page_size) {
-        carquet_mem_free(compressed);
-        CARQUET_SET_ERROR(error, CARQUET_ERROR_FILE_READ, "Failed to read dictionary data");
-        return CARQUET_ERROR_FILE_READ;
-    }
 
-    /* Verify CRC32 if present */
-    if (page_header.has_crc && file_reader->options.verify_checksums) {
-        uint32_t computed_crc = carquet_crc32(compressed, page_header.compressed_page_size);
-        uint32_t expected_crc = (uint32_t)page_header.crc;
-        if (computed_crc != expected_crc) {
-            carquet_mem_free(compressed);
-            CARQUET_SET_ERROR(error, CARQUET_ERROR_CRC_MISMATCH,
-                "Dictionary page CRC mismatch: expected 0x%08X, got 0x%08X",
-                expected_crc, computed_crc);
-            return CARQUET_ERROR_CRC_MISMATCH;
-        }
-    }
-
-    /* Decompress if needed */
-    uint8_t* page_data;
-    size_t page_size;
+    /* The dictionary's bytes: kept decompressed by the I/O source; else the
+     * compressed ones in its view, or read into memory of our own, then
+     * decompressed into the source's memory where it offers some, else into a
+     * buffer of our own. Bytes of the source's are parsed where they lie when
+     * they outlive the page (views_outlive_pages), and are used only then. */
+    const carquet_io_t* io = file_reader->has_io ? &file_reader->io : NULL;
+    bool outlive = io && io->views_outlive_pages;
+    bool compressed_page = col_meta->codec != CARQUET_COMPRESSION_UNCOMPRESSED;
+    size_t compressed_size = (size_t)page_header.compressed_page_size;
+    size_t uncompressed_size = (size_t)page_header.uncompressed_page_size;
+    const uint8_t* kept = compressed_page && outlive && io->view_decompressed
+        ? io->view_decompressed(io->ctx, dict_data_offset, uncompressed_size) : NULL;
+    const uint8_t* viewed = !kept && io && io->view && (compressed_page || outlive)
+        ? io->view(io->ctx, dict_data_offset, compressed_size) : NULL;
+    uint8_t* page_data = (uint8_t*)kept;
+    size_t page_size = uncompressed_size;
     size_t dict_cap = 0;
+    carquet_data_ownership_t ownership = kept ? CARQUET_DATA_VIEW : CARQUET_DATA_OWNED;
 
-    if (col_meta->codec == CARQUET_COMPRESSION_UNCOMPRESSED) {
-        page_data = compressed;
-        page_size = page_header.compressed_page_size;
-        dict_cap = page_header.compressed_page_size;
-    } else {
-        page_data = carquet_mem_pool_alloc(page_header.uncompressed_page_size, &dict_cap);
-        if (!page_data) {
-            carquet_mem_free(compressed);
-            CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate decompress buffer");
-            return CARQUET_ERROR_OUT_OF_MEMORY;
+    if (!kept) {
+        uint8_t* read = NULL; /* the compressed bytes, read into memory of our own */
+        const uint8_t* compressed = viewed;
+        if (!compressed) {
+            read = carquet_mem_malloc(compressed_size);
+            if (!read) {
+                CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate compressed buffer");
+                return CARQUET_ERROR_OUT_OF_MEMORY;
+            }
+            if (prebuf_read_at(file_reader, dict_data_offset, read, page_header.compressed_page_size) != compressed_size) {
+                carquet_mem_free(read);
+                CARQUET_SET_ERROR(error, CARQUET_ERROR_FILE_READ, "Failed to read dictionary data");
+                return CARQUET_ERROR_FILE_READ;
+            }
+            compressed = read;
         }
 
-        char diag[CARQUET_DECOMPRESS_DIAG_SIZE];
-        status = carquet_decompress_page_diag(col_meta->codec,
-            compressed, page_header.compressed_page_size,
-            page_data, page_header.uncompressed_page_size, &page_size,
-            diag, sizeof(diag));
-        carquet_mem_free(compressed);
+        /* Verify CRC32 if present */
+        if (page_header.has_crc && file_reader->options.verify_checksums) {
+            uint32_t computed_crc = carquet_crc32(compressed, page_header.compressed_page_size);
+            uint32_t expected_crc = (uint32_t)page_header.crc;
+            if (computed_crc != expected_crc) {
+                carquet_mem_free(read);
+                CARQUET_SET_ERROR(error, CARQUET_ERROR_CRC_MISMATCH,
+                    "Dictionary page CRC mismatch: expected 0x%08X, got 0x%08X",
+                    expected_crc, computed_crc);
+                return CARQUET_ERROR_CRC_MISMATCH;
+            }
+        }
 
-        if (status != CARQUET_OK) {
-            carquet_mem_pool_give(page_data, dict_cap);
-            CARQUET_SET_ERROR(error, status,
-                "Failed to decompress dictionary page at file offset %lld%s%s "
-                "(codec=%d, compressed=%d, uncompressed=%d)",
-                (long long)dict_offset,
-                diag[0] ? ": " : "", diag,
-                (int)col_meta->codec,
-                page_header.compressed_page_size, page_header.uncompressed_page_size);
-            return status;
+        if (!compressed_page) {
+            /* our read becomes the dictionary's; a view (it outlives the page) is used in place */
+            page_data = read ? read : (uint8_t*)viewed;
+            page_size = compressed_size;
+            dict_cap = compressed_size;
+            ownership = read ? CARQUET_DATA_OWNED : CARQUET_DATA_VIEW;
+        } else {
+            uint8_t* into = outlive && io->decompress_into && io->decompressed
+                ? io->decompress_into(io->ctx, dict_data_offset, uncompressed_size) : NULL;
+            uint8_t* target = into ? into : carquet_mem_pool_alloc(uncompressed_size, &dict_cap);
+            if (!target) {
+                carquet_mem_free(read);
+                CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to allocate decompress buffer");
+                return CARQUET_ERROR_OUT_OF_MEMORY;
+            }
+
+            char diag[CARQUET_DECOMPRESS_DIAG_SIZE];
+            status = carquet_decompress_page_diag(col_meta->codec,
+                compressed, compressed_size, target, uncompressed_size, &page_size,
+                diag, sizeof(diag));
+            carquet_mem_free(read);
+            page_data = target;
+            if (into) {
+                const uint8_t* got = io->decompressed(io->ctx, dict_data_offset, into, uncompressed_size,
+                                                      status == CARQUET_OK);
+                if (status == CARQUET_OK) {
+                    page_data = (uint8_t*)got;
+                    ownership = CARQUET_DATA_VIEW;
+                }
+            }
+
+            if (status != CARQUET_OK) {
+                if (!into) {
+                    carquet_mem_pool_give(target, dict_cap);
+                }
+                CARQUET_SET_ERROR(error, status,
+                    "Failed to decompress dictionary page at file offset %lld%s%s "
+                    "(codec=%d, compressed=%d, uncompressed=%d)",
+                    (long long)dict_offset,
+                    diag[0] ? ": " : "", diag,
+                    (int)col_meta->codec,
+                    page_header.compressed_page_size, page_header.uncompressed_page_size);
+                return status;
+            }
         }
     }
 
@@ -3134,10 +3172,10 @@ static carquet_status_t load_dictionary_page_fread_at(
     status = carquet_read_dictionary_page(
         reader, page_data, page_size,
         &page_header.dictionary_page_header,
-        CARQUET_DATA_OWNED, error);
+        ownership, error);
 
     if (status == CARQUET_OK) {
-        reader->dictionary_capacity = dict_cap;
+        reader->dictionary_capacity = ownership == CARQUET_DATA_OWNED ? dict_cap : 0;
         int64_t dict_end;
         if (!checked_add_i64(dict_offset,
                              (int64_t)header_size, &dict_end) ||
@@ -3150,11 +3188,11 @@ static carquet_status_t load_dictionary_page_fread_at(
             carquet_resolve_data_start_offset(col_meta->data_page_offset, dict_end);
     }
 
-    if (status != CARQUET_OK) {
-        if (page_data != compressed) {
+    if (status != CARQUET_OK && ownership == CARQUET_DATA_OWNED) {
+        if (compressed_page) {
             carquet_mem_pool_give(page_data, dict_cap);
         } else {
-            carquet_mem_free(compressed);
+            carquet_mem_free(page_data);
         }
     }
 
@@ -3487,7 +3525,7 @@ static carquet_status_t load_next_page_mmap(
     size_t page_size;
     bool payload_retained = false;
 
-    status = prepare_data_page_payload(reader, col_meta, &page_header, page_data_ptr,
+    status = prepare_data_page_payload(reader, col_meta, &page_header, page_data_ptr, NULL,
                                        &page_data, &page_size, &payload_retained,
                                        error);
     if (status != CARQUET_OK) {
@@ -3645,12 +3683,18 @@ static carquet_status_t load_next_page_fread(
         return CARQUET_ERROR_INVALID_PAGE;
     }
 
-    /* The compressed page data: in place where an I/O source holds it (no copy),
-     * else read into a reusable buffer (from prebuffer or file) */
+    /* A page the source keeps decompressed is neither read nor decompressed.
+     * Else the compressed page data: in place where an I/O source holds it (no
+     * copy), else read into a reusable buffer (from prebuffer or file) */
     const carquet_io_t* io = file_reader->has_io ? &file_reader->io : NULL;
-    const uint8_t* compressed = io && io->view
+    bool compressed_page = data_page_is_compressed(col_meta, &page_header);
+    const uint8_t* kept = compressed_page && io && io->view_decompressed
+        ? io->view_decompressed(io->ctx, page_data_offset, (size_t)page_header.uncompressed_page_size) : NULL;
+    const uint8_t* compressed = !kept && io && io->view
         ? io->view(io->ctx, page_data_offset, (size_t)page_header.compressed_page_size) : NULL;
-    if (!compressed) {
+    /* the page's bytes will be the source's: kept, or viewed and not compressed */
+    bool sourced = kept || (compressed && !compressed_page);
+    if (!kept && !compressed) {
         take_spare_page(reader, &reader->page_buffer, &reader->page_buffer_capacity);
         if ((size_t)page_header.compressed_page_size > reader->page_buffer_capacity) {
             /* The old contents are not needed: the page is read anew. */
@@ -3672,8 +3716,8 @@ static carquet_status_t load_next_page_fread(
         }
     }
 
-    /* Verify CRC32 if present */
-    if (page_header.has_crc && file_reader->options.verify_checksums) {
+    /* Verify CRC32 if present (a kept page was checked when it was read) */
+    if (!kept && page_header.has_crc && file_reader->options.verify_checksums) {
         uint32_t computed_crc = carquet_crc32(compressed, page_header.compressed_page_size);
         uint32_t expected_crc = (uint32_t)page_header.crc;
         if (computed_crc != expected_crc) {
@@ -3698,14 +3742,27 @@ static carquet_status_t load_next_page_fread(
      * decompress the data tail, so both fread and mmap paths share this helper.
      * A compressed page whose BYTE_ARRAY values will point into its payload
      * comes back already on the retained list (payload_retained). */
-    const uint8_t* page_data;
-    size_t page_size;
+    const uint8_t* page_data = kept;
+    size_t page_size = (size_t)page_header.uncompressed_page_size;
     bool payload_retained = false;
-    status = prepare_data_page_payload(reader, col_meta, &page_header, compressed,
-                                       &page_data, &page_size, &payload_retained,
-                                       error);
-    if (status != CARQUET_OK) {
-        return status;
+    if (!kept) {
+        /* decompressed into the source's memory where it offers some: it keeps the page */
+        uint8_t* into = compressed_page && io && io->decompress_into && io->decompressed
+            ? io->decompress_into(io->ctx, page_data_offset, (size_t)page_header.uncompressed_page_size) : NULL;
+        status = prepare_data_page_payload(reader, col_meta, &page_header, compressed, into,
+                                           &page_data, &page_size, &payload_retained,
+                                           error);
+        if (into) {
+            const uint8_t* read = io->decompressed(io->ctx, page_data_offset, into,
+                                                   (size_t)page_header.uncompressed_page_size, status == CARQUET_OK);
+            if (status == CARQUET_OK) {
+                page_data = read;
+                sourced = true;
+            }
+        }
+        if (status != CARQUET_OK) {
+            return status;
+        }
     }
 
     if (page_values_viewable_after_def_bits(reader, page_encoding)) {
@@ -3779,7 +3836,7 @@ static carquet_status_t load_next_page_fread(
      * (Reading the page straight into a new retained node was measured slower:
      * the kernel then copies into never-touched memory.) */
     if (!payload_retained && page_values_point_into_payload(reader, page_encoding) &&
-        !adopt_page_buffer(reader, page_data)) {
+        !(sourced && io->views_outlive_pages) && !adopt_page_buffer(reader, page_data)) {
         uint8_t* retained = carquet_column_retain_page(reader, page_data, page_size);
         if (!retained) {
             CARQUET_SET_ERROR(error, CARQUET_ERROR_OUT_OF_MEMORY, "Failed to retain page data");
