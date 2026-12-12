@@ -118,6 +118,7 @@ typedef struct {
 } pool_block_t;
 
 static pool_block_t g_pool[CARQUET_MEM_POOL_SLOTS];
+static bool g_pool_enabled = true;
 static int g_pool_count;
 static size_t g_pool_bytes;
 static uint64_t g_pool_seq;
@@ -192,7 +193,7 @@ static void free_all(void** blocks, int n) {
 
 void* carquet_mem_pool_try_take(size_t size, size_t* capacity) {
 #ifdef POOL_HAVE_LOCK
-    if (size < CARQUET_MEM_POOL_MIN_BLOCK || pool_count_relaxed() == 0) return NULL;
+    if (!g_pool_enabled || size < CARQUET_MEM_POOL_MIN_BLOCK || pool_count_relaxed() == 0) return NULL;
     void* stale[CARQUET_MEM_POOL_SLOTS];
     time_t now = time(NULL);
     void* found = NULL;
@@ -223,7 +224,7 @@ void* carquet_mem_pool_try_take(size_t size, size_t* capacity) {
 void carquet_mem_pool_give(void* ptr, size_t capacity) {
     if (!ptr) return;
 #ifdef POOL_HAVE_LOCK
-    if (capacity >= CARQUET_MEM_POOL_MIN_BLOCK && capacity <= CARQUET_MEM_POOL_MAX_BYTES) {
+    if (g_pool_enabled && capacity >= CARQUET_MEM_POOL_MIN_BLOCK && capacity <= CARQUET_MEM_POOL_MAX_BYTES) {
         void* stale[CARQUET_MEM_POOL_SLOTS];
         time_t now = time(NULL);
         bool kept = false;
@@ -284,4 +285,9 @@ void carquet_mem_pool_flush(void) {
     pool_unlock();
     free_all(blocks, n);
 #endif
+}
+
+void carquet_set_pooling(bool enabled) {
+    if (!enabled) carquet_mem_pool_flush();
+    g_pool_enabled = enabled;
 }

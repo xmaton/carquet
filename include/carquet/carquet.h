@@ -439,6 +439,20 @@ CARQUET_API CARQUET_PURE
 const carquet_allocator_t* carquet_get_allocator(void);
 
 /**
+ * @brief Turn the pool of large blocks on or off (on by default).
+ *
+ * The pool keeps freed blocks of 256 KiB and more for reuse, so a reader
+ * that frees and allocates page buffers does not go to the allocator each
+ * time. An allocator that already reuses large blocks can turn it off: every
+ * block then goes straight to the allocator. Turning it off frees the blocks
+ * it holds.
+ *
+ * @warning Not thread-safe. Must be called before any concurrent Carquet usage.
+ */
+CARQUET_API
+void carquet_set_pooling(bool enabled);
+
+/**
  * @brief Free a memory block that Carquet handed to the caller.
  *
  * Use this for buffers whose ownership Carquet transfers to the caller, such
