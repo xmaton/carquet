@@ -594,14 +594,21 @@ static bool page_values_viewable_after_def_bits(
 #endif
 }
 
-/* A few page buffers are kept for reuse: about the pages in flight. */
+/* A few page buffers are kept for reuse: about the pages in flight. Of the
+ * large ones only one, as a reader of many columns would hold several times
+ * its largest pages otherwise. */
 #define CARQUET_MAX_SPARE_PAGES 4
+#define CARQUET_LARGE_SPARE_PAGE ((size_t)2 * 1024 * 1024)
 
 /* A spare, or the pool, takes a node's own buffer; a copy is freed with it. */
 static void spare_or_free_page(carquet_column_reader_t* reader, carquet_retained_page_t* p) {
     int spares = 0;
-    for (carquet_retained_page_t* s = reader->spare_pages; s; s = s->next) spares++;
-    if (p->owned && spares < CARQUET_MAX_SPARE_PAGES) {
+    bool large = false;
+    for (carquet_retained_page_t* s = reader->spare_pages; s; s = s->next) {
+        spares++;
+        large = large || s->size > CARQUET_LARGE_SPARE_PAGE;
+    }
+    if (p->owned && spares < CARQUET_MAX_SPARE_PAGES && !(large && p->size > CARQUET_LARGE_SPARE_PAGE)) {
         p->next = reader->spare_pages;
         reader->spare_pages = p;
         return;
