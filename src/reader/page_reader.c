@@ -1094,6 +1094,8 @@ static bool lazy_values_begin(carquet_column_reader_t* reader,
             if (value_size == 0) {
                 kind = CARQUET_LAZY_BYTE_ARRAY;
                 reader->lazy_offset = 0;
+                reader->lazy_offsets = reader->page_index && reader->page_index[0] == (uint32_t)count
+                    ? reader->page_index + 1 : NULL;
                 break;
             }
             if (remaining / value_size < (size_t)count) return false;
@@ -1215,6 +1217,17 @@ static carquet_status_t read_lazy_values(
             }
             break;
         case CARQUET_LAZY_BYTE_ARRAY: {
+            if (reader->lazy_offsets) {
+                /* value i is the bytes between its length and value i + 1's */
+                const uint32_t* at = reader->lazy_offsets + first;
+                carquet_byte_array_t* ba = (carquet_byte_array_t*)out;
+                for (int32_t i = 0; i < count; i++) {
+                    ba[i].data = (uint8_t*)(reader->lazy_ptr + at[i] + 4);
+                    ba[i].length = (int32_t)(at[i + 1] - at[i] - 4);
+                }
+                reader->lazy_offset = at[count];
+                break;
+            }
             const uint8_t* p = reader->lazy_ptr;
             size_t size = reader->lazy_size;
             size_t pos = reader->lazy_offset;
@@ -3627,6 +3640,71 @@ static bool adopt_page_buffer(carquet_column_reader_t* reader, const uint8_t* pa
     return true;
 }
 
+/* A flat PLAIN BYTE_ARRAY page that an I/O source keeps decompressed carries
+ * a value index after its payload, at value_index_at: the number of values,
+ * then each value's offset from the first value's, then the end's. A page read
+ * again from the source then needs no walk over its lengths. The index is
+ * written before the page is handed to the source, so readers never see it
+ * half done. */
+static size_t value_index_at(const parquet_page_header_t* header) {
+    return ((size_t)header->uncompressed_page_size + 3) & ~(size_t)3;
+}
+
+/* The value index's size, padding included, or 0 for a page without one. */
+static size_t value_index_size(const carquet_column_reader_t* reader,
+                               const parquet_page_header_t* header) {
+    bool is_v2 = header->type == CARQUET_PAGE_DATA_V2;
+    carquet_encoding_t encoding = is_v2 ? header->data_page_header_v2.encoding
+                                        : header->data_page_header.encoding;
+    int32_t num_values = is_v2 ? header->data_page_header_v2.num_values
+                               : header->data_page_header.num_values;
+    if (reader->type != CARQUET_PHYSICAL_BYTE_ARRAY || encoding != CARQUET_ENCODING_PLAIN ||
+        reader->max_rep_level > 0 || num_values < 0) {
+        return 0;
+    }
+    return (value_index_at(header) - (size_t)header->uncompressed_page_size) +
+           ((size_t)num_values + 2) * sizeof(uint32_t);
+}
+
+/* Writes the value index of page (value_index_size) at index. A page it
+ * cannot walk gets a count no read matches, and is walked as read. */
+static void build_value_index(const carquet_column_reader_t* reader,
+                              const parquet_page_header_t* header,
+                              const uint8_t* page, size_t size, uint32_t* index) {
+    bool is_v2 = header->type == CARQUET_PAGE_DATA_V2;
+    int32_t num_values = is_v2 ? header->data_page_header_v2.num_values
+                               : header->data_page_header.num_values;
+    index[0] = UINT32_MAX;
+    /* the values follow the levels: a flat column has definition levels only */
+    size_t start = 0;
+    if (is_v2) {
+        start = (size_t)header->data_page_header_v2.repetition_levels_byte_length +
+                (size_t)header->data_page_header_v2.definition_levels_byte_length;
+    } else if (reader->max_def_level > 0) {
+        if (header->data_page_header.definition_level_encoding == CARQUET_ENCODING_BIT_PACKED) {
+            start = ((size_t)num_values * (size_t)bit_width_for_max(reader->max_def_level) + 7) / 8;
+        } else if (size >= 4) {
+            start = 4 + (size_t)carquet_read_u32_le(page);
+        } else {
+            return;
+        }
+    }
+    if (start > size) {
+        return;
+    }
+    size_t pos = start;
+    uint32_t n = 0;
+    while (pos < size && n < (uint32_t)num_values) {
+        if (size - pos < 4) return;
+        uint32_t len = carquet_read_u32_le(page + pos);
+        if (len > size - pos - 4) return;
+        index[1 + n++] = (uint32_t)(pos - start);
+        pos += 4 + (size_t)len;
+    }
+    index[1 + n] = (uint32_t)(pos - start);
+    index[0] = n;
+}
+
 /* ============================================================================
  * Helper: Load and decode a new page (fread path)
  * ============================================================================
@@ -3695,8 +3773,12 @@ static carquet_status_t load_next_page_fread(
      * copy), else read into a reusable buffer (from prebuffer or file) */
     const carquet_io_t* io = file_reader->has_io ? &file_reader->io : NULL;
     bool compressed_page = data_page_is_compressed(col_meta, &page_header);
+    /* the source keeps the payload and its value index (value_index_size) */
+    size_t index_size = value_index_size(reader, &page_header);
+    size_t kept_size = index_size ? value_index_at(&page_header) + index_size
+                                  : (size_t)page_header.uncompressed_page_size;
     const uint8_t* kept = compressed_page && io && io->view_decompressed
-        ? io->view_decompressed(io->ctx, page_data_offset, (size_t)page_header.uncompressed_page_size) : NULL;
+        ? io->view_decompressed(io->ctx, page_data_offset, kept_size) : NULL;
     const uint8_t* compressed = !kept && io && io->view
         ? io->view(io->ctx, page_data_offset, (size_t)page_header.compressed_page_size) : NULL;
     /* the page's bytes will be the source's: kept, or viewed and not compressed */
@@ -3752,24 +3834,33 @@ static carquet_status_t load_next_page_fread(
     const uint8_t* page_data = kept;
     size_t page_size = (size_t)page_header.uncompressed_page_size;
     bool payload_retained = false;
+    bool in_source = kept != NULL; /* the page lies in the source's memory, with its value index */
     if (!kept) {
         /* decompressed into the source's memory where it offers some: it keeps the page */
         uint8_t* into = compressed_page && io && io->decompress_into && io->decompressed
-            ? io->decompress_into(io->ctx, page_data_offset, (size_t)page_header.uncompressed_page_size) : NULL;
+            ? io->decompress_into(io->ctx, page_data_offset, kept_size) : NULL;
         status = prepare_data_page_payload(reader, col_meta, &page_header, compressed, into,
                                            &page_data, &page_size, &payload_retained,
                                            error);
+        if (into && index_size && status == CARQUET_OK) {
+            build_value_index(reader, &page_header, into, page_size,
+                              (uint32_t*)(into + value_index_at(&page_header)));
+        }
         if (into) {
-            const uint8_t* read = io->decompressed(io->ctx, page_data_offset, into,
-                                                   (size_t)page_header.uncompressed_page_size, status == CARQUET_OK);
+            const uint8_t* read = io->decompressed(io->ctx, page_data_offset, into, kept_size,
+                                                   status == CARQUET_OK);
             if (status == CARQUET_OK) {
                 page_data = read;
                 sourced = true;
+                in_source = true;
             }
         }
         if (status != CARQUET_OK) {
             return status;
         }
+    }
+    if (in_source && index_size) {
+        reader->page_index = (const uint32_t*)(page_data + value_index_at(&page_header));
     }
 
     if (page_values_viewable_after_def_bits(reader, page_encoding)) {
@@ -3887,6 +3978,7 @@ static carquet_status_t load_next_page(
     carquet_error_t* error) {
 
     carquet_reader_t* file_reader = reader->file_reader;
+    reader->page_index = NULL; /* until a page kept by the source sets it */
 
     /* Use mmap/buffer path if memory-mapped or buffer-based reader */
     if (file_reader->mmap_data != NULL) {

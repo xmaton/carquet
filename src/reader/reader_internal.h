@@ -238,6 +238,9 @@ struct carquet_column_reader {
     size_t lazy_size;
     int32_t lazy_pos;           /* dense values drawn so far */
     size_t lazy_offset;         /* CARQUET_LAZY_BYTE_ARRAY: byte offset of value lazy_pos */
+    const uint32_t* lazy_offsets; /* CARQUET_LAZY_BYTE_ARRAY: each value's offset from lazy_ptr
+                                   * (the page's value index), or NULL to walk the lengths */
+    const uint32_t* page_index; /* the loaded page's value index, or NULL (build_value_index) */
     carquet_rle_decoder_t lazy_rle;   /* positioned at lazy_pos */
     void* direct_target;        /* Set only inside carquet_read_next_page():
                                  * the caller's buffer, for a page that fits it */

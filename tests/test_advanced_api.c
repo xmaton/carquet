@@ -6,6 +6,7 @@
  */
 
 #include <carquet/carquet.h>
+#include "reader/reader_internal.h"
 #include "test_helpers.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1198,6 +1199,9 @@ static int test_open_io(void) {
                     if (keep && c == 1 && sa[1][i].length > 0 && !io_test_holds(&src, sa[1][i].data))
                         TEST_FAIL("open_io", "a string copied out of the source's bytes");
                 }
+                /* the second pass reads pages the source kept: by their value index, not a walk */
+                if (mode == 3 && lazy && c == 1 && !b->lazy_offsets)
+                    TEST_FAIL("open_io", "a kept page read without its value index");
                 carquet_column_reader_free(a);
                 carquet_column_reader_free(b);
             }
